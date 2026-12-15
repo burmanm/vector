@@ -1,0 +1,155 @@
+# Builds Linux release packages for a ref of this fork and attaches them to a prerelease.
+#
+# The build job mirrors `build-linux-gnu-native` in publish.yml, which only runs in
+# vectordotdev/vector and on its larger runners. The checked-out ref supplies the Makefile,
+# packaging scripts, setup action and release profile, so the packages are built like a
+# release, on the custom channel: version `<cargo version>.custom.<sha>`.
+
+name: Fork Packages
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: "Git ref to build (branch, tag, or SHA). Defaults to the ref the workflow runs on."
+        type: string
+        required: false
+
+env:
+  VERBOSE: true
+  CI: true
+  DISABLE_MOLD: true
+  DEBIAN_FRONTEND: noninteractive
+  CONTAINER_TOOL: docker
+  CHANNEL: custom
+
+jobs:
+  generate-publish-metadata:
+    name: Generate Publish-related Metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      vector_version: ${{ steps.generate-publish-metadata.outputs.vector_version }}
+      vector_build_desc: ${{ steps.generate-publish-metadata.outputs.vector_build_desc }}
+      git_sha: ${{ steps.sha.outputs.git_sha }}
+    steps:
+      - name: Checkout Vector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.git_ref || github.sha }}
+      - uses: ./.github/actions/setup
+        with:
+          vdev: true
+      - name: Generate publish metadata
+        id: generate-publish-metadata
+        run: make ci-generate-publish-metadata
+      - name: Resolve commit
+        id: sha
+        run: echo "git_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-linux-gnu:
+    name: Build Vector for ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: almalinux:8@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b
+      env:
+        HOME: /root
+    # Standard runners are about half as fast as the release runners.
+    timeout-minutes: 360
+    needs: generate-publish-metadata
+    env:
+      VECTOR_VERSION: ${{ needs.generate-publish-metadata.outputs.vector_version }}
+      VECTOR_BUILD_DESC: ${{ needs.generate-publish-metadata.outputs.vector_build_desc }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install system dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc gcc-c++ make cmake perl perl-IPC-Cmd \
+            openssl-devel cyrus-sasl-devel zlib-devel \
+            pkgconfig clang \
+            rpm-build sudo \
+            git tar gzip xz which findutils \
+            curl unzip
+      - name: Build cmark-gfm from source
+        env:
+          CMARK_GFM_TAG: "0.29.0.gfm.13"
+          CMARK_GFM_SHA: "587a12bb54d95ac37241377e6ddc93ea0e45439b"
+        run: |
+          git clone --depth 1 --branch "$CMARK_GFM_TAG" https://github.com/github/cmark-gfm.git /tmp/cmark-gfm
+          actual_sha="$(git -C /tmp/cmark-gfm rev-parse HEAD)"
+          if [ "$actual_sha" != "$CMARK_GFM_SHA" ]; then
+            echo "::error::cmark-gfm tag $CMARK_GFM_TAG resolved to $actual_sha, expected $CMARK_GFM_SHA"
+            exit 1
+          fi
+          cmake -S /tmp/cmark-gfm -B /tmp/cmark-gfm/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib64
+          cmake --build /tmp/cmark-gfm/build -j "$(nproc)"
+          cmake --install /tmp/cmark-gfm/build
+          ldconfig
+          rm -rf /tmp/cmark-gfm
+          cmark-gfm --version
+      - name: Checkout Vector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.generate-publish-metadata.outputs.git_sha }}
+      - uses: ./.github/actions/setup
+        with:
+          rust: true
+          cargo-deb: true
+          protoc: true
+      - name: Build Vector
+        env:
+          # Same workaround as publish.yml: https://github.com/vectordotdev/vector/issues/26568
+          ac_cv_header_keyutils_h: "no"
+        run: make NATIVE=true package-${{ matrix.target }}-all
+      - name: Stage package artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vector-${{ env.VECTOR_VERSION }}-${{ matrix.target }}
+          path: target/artifacts/vector*
+
+  publish-github:
+    name: Publish to a GitHub prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs:
+      - generate-publish-metadata
+      - build-linux-gnu
+    permissions:
+      contents: write # Required to create the release
+    env:
+      VECTOR_VERSION: ${{ needs.generate-publish-metadata.outputs.vector_version }}
+      GIT_SHA: ${{ needs.generate-publish-metadata.outputs.git_sha }}
+      GIT_REF: ${{ inputs.git_ref || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vector-${{ env.VECTOR_VERSION }}-*
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: sha256sum vector* > "vector-${VECTOR_VERSION}-SHA256SUMS"
+      - name: Create the prerelease
+        run: |
+          gh release create "v${VECTOR_VERSION}" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GIT_SHA" \
+            --prerelease \
+            --title "v${VECTOR_VERSION}" \
+            --notes "Custom build of \`${GIT_REF}\` at ${GIT_SHA}."
