@@ -1,9 +1,12 @@
-# Builds Linux release packages for a ref of this fork and attaches them to a prerelease.
+# Builds Linux RPMs for a ref of this fork and attaches them to a prerelease.
 #
-# The build job mirrors `build-linux-gnu-native` in publish.yml, which only runs in
+# The build job follows `build-linux-gnu-native` in publish.yml, which only runs in
 # vectordotdev/vector and on its larger runners. The checked-out ref supplies the Makefile,
-# packaging scripts, setup action and release profile, so the packages are built like a
-# release, on the custom channel: version `<cargo version>.custom.<sha>`.
+# packaging scripts, setup action and release profile, so the binary is built like a release,
+# on the custom channel: version `<cargo version>.custom.<sha>`.
+#
+# Unlike publish.yml, it builds on UBI 10, the base of the images the RPM is installed in, and
+# produces only the RPM.
 
 name: Fork Packages
 
@@ -22,7 +25,6 @@ env:
   VERBOSE: true
   CI: true
   DISABLE_MOLD: true
-  DEBIAN_FRONTEND: noninteractive
   CONTAINER_TOOL: docker
   CHANNEL: custom
 
@@ -51,13 +53,14 @@ jobs:
         run: echo "git_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build-linux-gnu:
-    name: Build Vector for ${{ matrix.target }}
+    name: Build Vector RPM for ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     container:
-      image: almalinux:8@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b
+      image: registry.access.redhat.com/ubi10/ubi:latest@sha256:0edef6e6b251ed736c36d5d323c8032feddda439a6159a68ff5e6400e04394b8
+      # Privileged to enable swap on the runner, see below.
+      options: --privileged
       env:
         HOME: /root
-    # Standard runners are about half as fast as the release runners.
     timeout-minutes: 360
     needs: generate-publish-metadata
     env:
@@ -68,39 +71,30 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            package: package-rpm-x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
+            package: package-rpm-aarch64
             runner: ubuntu-24.04-arm
     steps:
+      # The release profile links the binary with fat LTO, which runs out of memory on the 16 GB
+      # standard runners. The swap file lives in the workspace, which is on the runner's disk.
+      - name: Enable swap
+        run: |
+          swapfile="$GITHUB_WORKSPACE/../swapfile"
+          fallocate -l 16G "$swapfile"
+          chmod 600 "$swapfile"
+          mkswap "$swapfile"
+          swapon "$swapfile"
+          free -h
       - name: Install system dependencies
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             gcc gcc-c++ make cmake perl perl-IPC-Cmd \
             openssl-devel cyrus-sasl-devel zlib-devel \
-            pkgconfig clang \
+            pkgconf-pkg-config clang \
             rpm-build sudo \
-            git tar gzip xz which findutils \
-            curl unzip
-      - name: Build cmark-gfm from source
-        env:
-          CMARK_GFM_TAG: "0.29.0.gfm.13"
-          CMARK_GFM_SHA: "587a12bb54d95ac37241377e6ddc93ea0e45439b"
-        run: |
-          git clone --depth 1 --branch "$CMARK_GFM_TAG" https://github.com/github/cmark-gfm.git /tmp/cmark-gfm
-          actual_sha="$(git -C /tmp/cmark-gfm rev-parse HEAD)"
-          if [ "$actual_sha" != "$CMARK_GFM_SHA" ]; then
-            echo "::error::cmark-gfm tag $CMARK_GFM_TAG resolved to $actual_sha, expected $CMARK_GFM_SHA"
-            exit 1
-          fi
-          cmake -S /tmp/cmark-gfm -B /tmp/cmark-gfm/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr \
-            -DCMAKE_INSTALL_LIBDIR=lib64
-          cmake --build /tmp/cmark-gfm/build -j "$(nproc)"
-          cmake --install /tmp/cmark-gfm/build
-          ldconfig
-          rm -rf /tmp/cmark-gfm
-          cmark-gfm --version
+            git tar gzip xz which findutils unzip
       - name: Checkout Vector
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,18 +102,18 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust: true
-          cargo-deb: true
           protoc: true
       - name: Build Vector
         env:
           # Same workaround as publish.yml: https://github.com/vectordotdev/vector/issues/26568
           ac_cv_header_keyutils_h: "no"
-        run: make NATIVE=true package-${{ matrix.target }}-all
+        run: make NATIVE=true ${{ matrix.package }}
       - name: Stage package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vector-${{ env.VECTOR_VERSION }}-${{ matrix.target }}
-          path: target/artifacts/vector*
+          path: target/artifacts/vector*.rpm
+          if-no-files-found: error
 
   publish-github:
     name: Publish to a GitHub prerelease
