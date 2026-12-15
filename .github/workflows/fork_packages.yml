@@ -86,7 +86,7 @@ jobs:
           chmod 600 "$swapfile"
           mkswap "$swapfile"
           swapon "$swapfile"
-          free -h
+          grep -E '^(MemTotal|SwapTotal):' /proc/meminfo
       - name: Install system dependencies
         run: |
           dnf install -y --setopt=install_weak_deps=False \
