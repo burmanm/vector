@@ -11,8 +11,9 @@ use super::{
     AddCertToStoreSnafu, AddExtraChainCertSnafu, CaStackPushSnafu, ClientCertVerifier,
     EncodeAlpnProtocolsSnafu, FileOpenFailedSnafu, FileReadFailedSnafu, MaybeTls, NewCaStackSnafu,
     NewStoreBuilderSnafu, ParsePkcs12Snafu, PrivateKeyParseSnafu, Result, SetAlpnProtocolsSnafu,
-    SetCertificateSnafu, SetPrivateKeySnafu, SetSessionIdContextSnafu, SetVerifyCertSnafu,
-    SslBuildSnafu, TlsError, X509ParseSnafu, client_cert_verifier::verify_client_cert,
+    SetCertificateSnafu, SetMinTlsVersionSnafu, SetPrivateKeySnafu, SetSessionIdContextSnafu,
+    SetVerifyCertSnafu, SslBuildSnafu, TlsError, X509ParseSnafu,
+    client_cert_verifier::verify_client_cert,
 };
 use cfg_if::cfg_if;
 use lookup::lookup_v2::OptionalValuePath;
@@ -21,7 +22,7 @@ use openssl::{
     pkey::{PKey, Private},
     ssl::{
         AlpnError, ConnectConfiguration, SslContextBuilder, SslOptions, SslSessionCacheMode,
-        SslVerifyMode, select_next_proto,
+        SslVerifyMode, SslVersion, select_next_proto,
     },
     stack::Stack,
     x509::{X509, store::X509StoreBuilder, verify::X509CheckFlags},
@@ -160,6 +161,35 @@ pub struct TlsConfig {
     #[configurable(metadata(docs::examples = "www.example.com"))]
     #[configurable(metadata(docs::human_name = "Server Name"))]
     pub server_name: Option<String>,
+
+    /// The minimum TLS protocol version to negotiate.
+    ///
+    /// Applies to both incoming and outgoing connections. Connections whose peer supports only
+    /// older versions fail the handshake. When unset, TLS 1.2 and TLS 1.3 are both allowed.
+    #[configurable(metadata(docs::human_name = "Minimum TLS Version"))]
+    pub min_tls_version: Option<TlsVersion>,
+}
+
+/// A TLS protocol version.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsVersion {
+    /// TLS 1.2.
+    #[serde(rename = "1.2")]
+    Tls1_2,
+
+    /// TLS 1.3.
+    #[serde(rename = "1.3")]
+    Tls1_3,
+}
+
+impl From<TlsVersion> for SslVersion {
+    fn from(version: TlsVersion) -> Self {
+        match version {
+            TlsVersion::Tls1_2 => SslVersion::TLS1_2,
+            TlsVersion::Tls1_3 => SslVersion::TLS1_3,
+        }
+    }
 }
 
 impl TlsConfig {
@@ -183,6 +213,7 @@ pub struct TlsSettings {
     pub(super) identity: Option<IdentityStore>,
     alpn_protocols: Option<Vec<u8>>,
     server_name: Option<String>,
+    min_tls_version: Option<TlsVersion>,
     pub(super) client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
@@ -262,6 +293,7 @@ impl TlsSettings {
             identity: options.load_identity()?,
             alpn_protocols: options.parse_alpn_protocols()?,
             server_name: options.server_name.clone(),
+            min_tls_version: options.min_tls_version,
             client_cert_verifier: None,
         })
     }
@@ -358,7 +390,7 @@ impl TlsSettings {
                 // A resumed session skips certificate verification, so the verifier would not run.
                 context.set_session_cache_mode(SslSessionCacheMode::OFF);
                 context.set_options(SslOptions::NO_TICKET);
-                // Only matters if the acceptor ever enables TLS 1.3.
+                // TLS 1.3 sends tickets after the handshake, which `NO_TICKET` does not stop.
                 context.set_num_tickets(0).context(SslBuildSnafu)?;
             }
             _ => context.set_verify(if self.verify_certificate {
@@ -366,6 +398,11 @@ impl TlsSettings {
             } else {
                 SslVerifyMode::NONE
             }),
+        }
+        if let Some(version) = self.min_tls_version {
+            context
+                .set_min_proto_version(Some(version.into()))
+                .context(SetMinTlsVersionSnafu)?;
         }
         if for_server {
             // When it requests client certificates, OpenSSL fails the handshake of any client
@@ -437,6 +474,14 @@ impl TlsSettings {
                 .context(SetVerifyCertSnafu)?;
         }
 
+        self.apply_alpn_protocols(context, for_server)
+    }
+
+    fn apply_alpn_protocols(
+        &self,
+        context: &mut SslContextBuilder,
+        for_server: bool,
+    ) -> Result<()> {
         if let Some(alpn) = &self.alpn_protocols {
             if for_server {
                 // The server ALPN select callback requires a `'static` protocol list (see
@@ -706,6 +751,7 @@ impl fmt::Debug for TlsSettings {
         f.debug_struct("TlsSettings")
             .field("verify_certificate", &self.verify_certificate)
             .field("verify_hostname", &self.verify_hostname)
+            .field("min_tls_version", &self.min_tls_version)
             .field(
                 "has_client_cert_verifier",
                 &self.client_cert_verifier.is_some(),
@@ -1234,6 +1280,180 @@ mod test {
         let session = first.ssl().session().unwrap().to_owned();
         let second = connect(&connector, addr, Some(&session)).await;
         assert!(second.ssl().session_reused());
+    }
+
+    #[test]
+    fn min_tls_version_from_toml() {
+        let config: TlsConfig = toml::from_str(r#"min_tls_version = "1.3""#).unwrap();
+        assert_eq!(config.min_tls_version, Some(TlsVersion::Tls1_3));
+
+        let config: TlsConfig = toml::from_str(r#"min_tls_version = "1.2""#).unwrap();
+        assert_eq!(config.min_tls_version, Some(TlsVersion::Tls1_2));
+
+        toml::from_str::<TlsConfig>(r#"min_tls_version = "1.1""#)
+            .expect_err("versions older than TLS 1.2 are not accepted");
+    }
+
+    /// Server identity, as inline PEM, for a self-signed `localhost` certificate.
+    fn self_signed_localhost() -> (String, String) {
+        let (certificate, key) = crate::tls::test_util::self_signed_ca("localhost");
+        (
+            String::from_utf8(certificate.to_pem().unwrap()).unwrap(),
+            String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+        )
+    }
+
+    /// Handshakes with a Vector listener that requires `server_min`, using a client limited to
+    /// `client_max`. Returns the negotiated version.
+    async fn handshake_with_listener(
+        server_min: Option<TlsVersion>,
+        client_max: openssl::ssl::SslVersion,
+    ) -> std::result::Result<openssl::ssl::SslVersion, String> {
+        use std::pin::Pin;
+
+        use openssl::ssl::{SslConnector, SslMethod};
+
+        let (certificate, key) = self_signed_localhost();
+        let config = TlsEnableableConfig {
+            enabled: Some(true),
+            options: TlsConfig {
+                crt_file: Some(certificate.clone().into()),
+                key_file: Some(key.into()),
+                min_tls_version: server_min,
+                ..Default::default()
+            },
+        };
+        let mut listener = MaybeTlsSettings::from_config(Some(&config), true)
+            .unwrap()
+            .bind(&"127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            stream.handshake().await.ok();
+        });
+
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder
+            .cert_store_mut()
+            .add_cert(X509::from_pem(certificate.as_bytes()).unwrap())
+            .unwrap();
+        builder.set_max_proto_version(Some(client_max)).unwrap();
+        let ssl = builder
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+        let result = Pin::new(&mut stream)
+            .connect()
+            .await
+            .map(|()| stream.ssl().version2().unwrap())
+            .map_err(|error| error.to_string());
+        server.abort();
+        result
+    }
+
+    /// Handshakes with a server limited to `server_max`, using a Vector client that requires
+    /// `client_min`. Returns the negotiated version.
+    async fn handshake_with_server(
+        client_min: Option<TlsVersion>,
+        server_max: openssl::ssl::SslVersion,
+    ) -> std::result::Result<openssl::ssl::SslVersion, String> {
+        use std::pin::Pin;
+
+        use openssl::ssl::{SslAcceptor, SslConnector, SslMethod};
+
+        let (certificate, key) = self_signed_localhost();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(certificate.as_bytes()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+        acceptor.set_max_proto_version(Some(server_max)).unwrap();
+        let acceptor = acceptor.build();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut stream = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+            Pin::new(&mut stream).accept().await.ok();
+        });
+
+        let settings = TlsSettings::from_options(Some(&TlsConfig {
+            ca_file: Some(certificate.into()),
+            min_tls_version: client_min,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        settings.apply_context(&mut builder).unwrap();
+        let ssl = builder
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+        let result = Pin::new(&mut stream)
+            .connect()
+            .await
+            .map(|()| stream.ssl().version2().unwrap())
+            .map_err(|error| error.to_string());
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn listener_min_tls_version() {
+        use openssl::ssl::SslVersion;
+
+        // Without a minimum, a TLS 1.2 client is still accepted.
+        assert_eq!(
+            handshake_with_listener(None, SslVersion::TLS1_2).await,
+            Ok(SslVersion::TLS1_2)
+        );
+        assert_eq!(
+            handshake_with_listener(Some(TlsVersion::Tls1_3), SslVersion::TLS1_3).await,
+            Ok(SslVersion::TLS1_3)
+        );
+        let error = handshake_with_listener(Some(TlsVersion::Tls1_3), SslVersion::TLS1_2)
+            .await
+            .expect_err("a TLS 1.2 client must be rejected");
+        assert!(
+            error.contains("protocol version"),
+            "expected a protocol version failure, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_min_tls_version() {
+        use openssl::ssl::SslVersion;
+
+        // Without a minimum, a TLS 1.2 server is still accepted.
+        assert_eq!(
+            handshake_with_server(None, SslVersion::TLS1_2).await,
+            Ok(SslVersion::TLS1_2)
+        );
+        assert_eq!(
+            handshake_with_server(Some(TlsVersion::Tls1_3), SslVersion::TLS1_3).await,
+            Ok(SslVersion::TLS1_3)
+        );
+        let error = handshake_with_server(Some(TlsVersion::Tls1_3), SslVersion::TLS1_2)
+            .await
+            .expect_err("a TLS 1.2 server must be rejected");
+        assert!(
+            error.contains("protocol version"),
+            "expected a protocol version failure, got: {error}"
+        );
     }
 
     fn make_config(enabled: Option<bool>, set_crt: bool, set_key: bool) -> TlsEnableableConfig {

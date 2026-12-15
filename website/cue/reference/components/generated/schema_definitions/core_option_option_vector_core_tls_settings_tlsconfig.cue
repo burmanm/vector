@@ -50,6 +50,19 @@ _schemaDefinitions: "core::option::Option<vector_core::tls::settings::TlsConfig>
 		required: false
 		type: string: examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
 	}
+	min_tls_version: {
+		description: """
+			The minimum TLS protocol version to negotiate.
+
+			Applies to both incoming and outgoing connections. Connections whose peer supports only
+			older versions fail the handshake. When unset, TLS 1.2 and TLS 1.3 are both allowed.
+			"""
+		required: false
+		type: string: enum: {
+			"1.2": "TLS 1.2."
+			"1.3": "TLS 1.3."
+		}
+	}
 	server_name: {
 		description: """
 			Server name to use when using Server Name Indication (SNI).

@@ -128,6 +128,14 @@ pub(super) fn validate_tls_all_or_none(tls: &TlsConfig) -> crate::Result<()> {
     Ok(())
 }
 
+/// Refuse `min_tls_version`, which the greptimedb ingester's gRPC client cannot enforce.
+pub(super) fn reject_min_tls_version(tls: &TlsConfig) -> crate::Result<()> {
+    if tls.min_tls_version.is_some() {
+        return Err("GreptimeDB TLS does not support min_tls_version.".into());
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl ValidatedSink for GreptimeDBMetricsConfig {
     type Validated = ValidatedGreptimeDBMetrics;
@@ -137,6 +145,7 @@ impl ValidatedSink for GreptimeDBMetricsConfig {
 
         if let Some(tls) = &self.tls {
             validate_tls_all_or_none(tls)?;
+            reject_min_tls_version(tls)?;
         }
 
         Ok(ValidatedGreptimeDBMetrics {

@@ -14,7 +14,7 @@ use crate::sinks::{
     greptimedb::{
         GrpcCompression,
         metrics::{
-            config::{GreptimeDBMetricsConfig, validate_tls_all_or_none},
+            config::{GreptimeDBMetricsConfig, reject_min_tls_version, validate_tls_all_or_none},
             request::{GreptimeDBGrpcBatchOutput, GreptimeDBGrpcRequest},
         },
     },
@@ -49,6 +49,7 @@ fn new_client_from_config(config: &GreptimeDBGrpcServiceConfig) -> crate::Result
             key_file,
             key_pass,
             server_name,
+            min_tls_version: _,
         } = tls_config;
 
         if verify_certificate.is_some()
@@ -65,6 +66,7 @@ fn new_client_from_config(config: &GreptimeDBGrpcServiceConfig) -> crate::Result
         // The greptimedb ingester requires all three TLS paths (ca_file, crt_file,
         // key_file) to be set. Refuse a partial config rather than downgrading to plaintext.
         validate_tls_all_or_none(tls_config)?;
+        reject_min_tls_version(tls_config)?;
         match (ca_file, crt_file, key_file) {
             (Some(ca), Some(crt), Some(key)) => {
                 channel_config.client_tls = Some(ClientTlsOption {

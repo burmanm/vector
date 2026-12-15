@@ -41,7 +41,7 @@ pub use reload::{TlsAcceptorReloader, WeakTlsAcceptorReloader};
 pub use settings::{
     MaybeTlsSettings, PEM_START_MARKER, TEST_PEM_CA_PATH, TEST_PEM_CLIENT_CRT_PATH,
     TEST_PEM_CLIENT_KEY_PATH, TEST_PEM_CRT_PATH, TEST_PEM_INTERMEDIATE_CA_PATH, TEST_PEM_KEY_PATH,
-    TlsConfig, TlsEnableableConfig, TlsSettings, TlsSourceConfig,
+    TlsConfig, TlsEnableableConfig, TlsSettings, TlsSourceConfig, TlsVersion,
 };
 
 /// Install the built-in process-wide Rustls provider if none is already installed.
@@ -159,6 +159,8 @@ pub enum TlsError {
     SetVerifyCert { source: ErrorStack },
     #[snafu(display("Error setting the TLS session id context: {}", source))]
     SetSessionIdContext { source: ErrorStack },
+    #[snafu(display("Error setting the minimum TLS version: {}", source))]
+    SetMinTlsVersion { source: ErrorStack },
     #[snafu(display("Error setting SNI: {}", source))]
     SetSni { source: ErrorStack },
     #[snafu(display("Error setting ALPN protocols: {}", source))]
